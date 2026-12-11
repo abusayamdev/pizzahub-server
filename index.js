@@ -1,58 +1,133 @@
-require("dotenv").config();
+import "dotenv/config";
 
-const express = require("express");
-const cors = require("cors");
-const helmet = require("helmet");
-const morgan = require("morgan");
-const { MongoClient } = require("mongodb");
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import morgan from "morgan";
+
+import { MongoClient } from "mongodb";
+
+import { betterAuth } from "better-auth";
+import { mongodbAdapter } from "@better-auth/mongo-adapter";
+import { toNodeHandler } from "better-auth/node";
+import { createAuthMiddleware, APIError } from "better-auth/api";
 
 // ========================================
 // Environment Configuration
 // ========================================
 
-const app = express();
-
 const PORT = Number(process.env.PORT) || 5000;
+
 const NODE_ENV = process.env.NODE_ENV || "development";
+
 const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
 
 const MONGODB_URI = process.env.MONGODB_URI;
+
 const DB_NAME = process.env.DB_NAME || "pizzahub";
+
+const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL || "http://localhost:5000";
+
+const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET;
+
+// ========================================
+// Express Application
+// ========================================
+
+const app = express();
+
+app.disable("x-powered-by");
 
 // ========================================
 // MongoDB Configuration
 // ========================================
 
-let client;
+const client = new MongoClient(MONGODB_URI || "");
+
 let db;
 
-async function connectDB() {
-  if (!MONGODB_URI) {
-    throw new Error("MONGODB_URI is missing from environment variables.");
-  }
+// ========================================
+// BetterAuth Configuration
+// ========================================
 
-  client = new MongoClient(MONGODB_URI, {
-    serverSelectionTimeoutMS: 10000,
+let auth;
+
+function initializeAuth() {
+  auth = betterAuth({
+    appName: "PizzaHub",
+
+    baseURL: BETTER_AUTH_URL,
+
+    secret: BETTER_AUTH_SECRET,
+
+    trustedOrigins: [CLIENT_URL],
+
+    database: mongodbAdapter(db, {
+      client,
+    }),
+
+    // Email and Password Authentication
+    emailAndPassword: {
+      enabled: true,
+      minPasswordLength: 6,
+      maxPasswordLength: 128,
+    },
+
+    // Custom User Fields
+    user: {
+      additionalFields: {
+        role: {
+          type: ["customer", "vendor"],
+          required: false,
+          defaultValue: "customer",
+          input: true,
+        },
+
+        // Server-controlled account status
+        isBlocked: {
+          type: "boolean",
+          required: false,
+          defaultValue: false,
+          input: false,
+        },
+      },
+    },
+
+    // Server-side Registration Validation
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/sign-up/email") {
+          const { password, role } = ctx.body ?? {};
+
+          // Password validation
+          if (
+            typeof password !== "string" ||
+            !/[A-Z]/.test(password) ||
+            !/[a-z]/.test(password)
+          ) {
+            throw new APIError("BAD_REQUEST", {
+              message:
+                "Password must contain at least one uppercase and one lowercase letter.",
+            });
+          }
+
+          // Public registration only allows Customer and Vendor.
+          if (role !== undefined && role !== "customer" && role !== "vendor") {
+            throw new APIError("BAD_REQUEST", {
+              message: "Invalid account role.",
+            });
+          }
+        }
+      }),
+    },
   });
 
-  await client.connect();
-
-  db = client.db(DB_NAME);
-
-  // Verify database connection
-  await db.command({ ping: 1 });
-
-  console.log("MongoDB connected successfully.");
-  console.log(`Database: ${DB_NAME}`);
-
-  return db;
+  console.log("BetterAuth initialized successfully.");
 }
 
 // ========================================
-// Global Middleware
+// Security & CORS Middleware
 // ========================================
-
-app.disable("x-powered-by");
 
 app.use(helmet());
 
@@ -60,16 +135,33 @@ app.use(
   cors({
     origin: CLIENT_URL,
     credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
   }),
 );
 
 app.use(morgan(NODE_ENV === "production" ? "combined" : "dev"));
 
+// ========================================
+// BetterAuth Express Handler
+// IMPORTANT:
+// Must be mounted before express.json()
+// Express 5 wildcard syntax: *splat
+// ========================================
+
+app.all("/api/auth/*splat", (req, res, next) => {
+  return toNodeHandler(auth)(req, res, next);
+});
+
+// Body parsers for normal application APIs
 app.use(express.json({ limit: "1mb" }));
 
-app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+app.use(
+  express.urlencoded({
+    extended: true,
+    limit: "1mb",
+  }),
+);
 
 // ========================================
 // Root API
@@ -98,6 +190,7 @@ app.get("/api/health", async (req, res, next) => {
         service: "PizzaHub API",
         status: "healthy",
         database: "connected",
+        authentication: "configured",
         databaseName: DB_NAME,
         environment: NODE_ENV,
         timestamp: new Date().toISOString(),
@@ -109,7 +202,7 @@ app.get("/api/health", async (req, res, next) => {
 });
 
 // ========================================
-// MongoDB Test API
+// Database Test API
 // ========================================
 
 app.get("/api/db-test", async (req, res, next) => {
@@ -127,7 +220,7 @@ app.get("/api/db-test", async (req, res, next) => {
 });
 
 // ========================================
-// Not Found Handler
+// 404 Handler
 // ========================================
 
 app.use((req, res) => {
@@ -149,7 +242,10 @@ app.use((error, req, res, next) => {
     return next(error);
   }
 
-  const statusCode = Number.isInteger(error.status) ? error.status : 500;
+  const statusCode =
+    Number.isInteger(error.status) && error.status >= 400 && error.status <= 599
+      ? error.status
+      : 500;
 
   const message =
     NODE_ENV === "production"
@@ -167,25 +263,55 @@ app.use((error, req, res, next) => {
 // ========================================
 
 async function startServer() {
-  try {
-    // Connect database before starting API server
-    await connectDB();
+  let server;
 
-    const server = app.listen(PORT, () => {
-      console.log("------------------------------------");
-      console.log("       PIZZAHUB API SERVER");
-      console.log("------------------------------------");
+  try {
+    if (!MONGODB_URI) {
+      throw new Error("MONGODB_URI is missing.");
+    }
+
+    if (!BETTER_AUTH_SECRET || BETTER_AUTH_SECRET.length < 32) {
+      throw new Error(
+        "BETTER_AUTH_SECRET must contain at least 32 characters.",
+      );
+    }
+
+    if (!BETTER_AUTH_URL) {
+      throw new Error("BETTER_AUTH_URL is missing.");
+    }
+
+    if (!CLIENT_URL) {
+      throw new Error("CLIENT_URL is missing.");
+    }
+
+    // Connect MongoDB
+    await client.connect();
+
+    db = client.db(DB_NAME);
+
+    await db.command({ ping: 1 });
+
+    console.log("MongoDB connected successfully.");
+
+    // Initialize BetterAuth after database connection
+    initializeAuth();
+
+    // Start Express server
+    server = app.listen(PORT, () => {
+      console.log("--------------------------------------");
+      console.log("          PIZZAHUB API SERVER");
+      console.log("--------------------------------------");
       console.log(`Environment: ${NODE_ENV}`);
-      console.log(`Server URL: http://localhost:${PORT}`);
+      console.log(`Server: http://localhost:${PORT}`);
       console.log(`Database: ${DB_NAME}`);
-      console.log("------------------------------------");
-      console.log("Server is ready to accept requests.");
-      console.log("------------------------------------");
+      console.log(`Auth: ${BETTER_AUTH_URL}/api/auth`);
+      console.log("--------------------------------------");
+      console.log("Server is ready.");
     });
 
     // Graceful Shutdown
     const shutdown = (signal) => {
-      console.log(`${signal} received. Closing server...`);
+      console.log(`${signal} received. Shutting down...`);
 
       server.close(async (error) => {
         try {
@@ -199,8 +325,8 @@ async function startServer() {
 
           console.log("MongoDB connection closed.");
           console.log("PizzaHub server stopped.");
-        } catch (closeError) {
-          console.error("Database shutdown error:", closeError);
+        } catch (shutdownError) {
+          console.error(shutdownError);
           process.exitCode = 1;
         }
       });
@@ -212,9 +338,11 @@ async function startServer() {
     console.error("Failed to start PizzaHub Server:");
     console.error(error.message);
 
-    if (client) {
-      await client.close().catch(() => {});
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
     }
+
+    await client.close().catch(() => {});
 
     process.exitCode = 1;
   }
