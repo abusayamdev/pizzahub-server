@@ -9,7 +9,7 @@ import { MongoClient } from "mongodb";
 
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
-import { toNodeHandler } from "better-auth/node";
+import { toNodeHandler, fromNodeHeaders } from "better-auth/node";
 import { createAuthMiddleware, APIError } from "better-auth/api";
 
 // ========================================
@@ -111,7 +111,7 @@ function initializeAuth() {
             });
           }
 
-          // Public registration only allows Customer and Vendor.
+          // Public registration only allows Customer and Vendor
           if (role !== undefined && role !== "customer" && role !== "vendor") {
             throw new APIError("BAD_REQUEST", {
               message: "Invalid account role.",
@@ -144,16 +144,17 @@ app.use(morgan(NODE_ENV === "production" ? "combined" : "dev"));
 
 // ========================================
 // BetterAuth Express Handler
-// IMPORTANT:
-// Must be mounted before express.json()
-// Express 5 wildcard syntax: *splat
+// IMPORTANT: Must be before express.json()
 // ========================================
 
 app.all("/api/auth/*splat", (req, res, next) => {
   return toNodeHandler(auth)(req, res, next);
 });
 
-// Body parsers for normal application APIs
+// ========================================
+// Body Parsers
+// ========================================
+
 app.use(express.json({ limit: "1mb" }));
 
 app.use(
@@ -162,6 +163,81 @@ app.use(
     limit: "1mb",
   }),
 );
+
+// ========================================
+// Authentication Middleware
+// ========================================
+
+// Verify BetterAuth session
+
+const verifySession = async (req, res, next) => {
+  try {
+    const session = await auth.api.getSession({
+      headers: fromNodeHeaders(req.headers),
+    });
+
+    if (!session) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized. Please login first.",
+      });
+    }
+
+    // Attach authenticated user and session
+    req.user = session.user;
+    req.session = session.session;
+
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ========================================
+// Blocked Account Middleware
+// ========================================
+
+const verifyNotBlocked = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      message: "Authentication required.",
+    });
+  }
+
+  if (req.user.isBlocked === true) {
+    return res.status(403).json({
+      success: false,
+      message: "Your account has been blocked.",
+    });
+  }
+
+  next();
+};
+
+// ========================================
+// Role-Based Authorization Middleware
+// ========================================
+
+const verifyRole = (...allowedRoles) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+    }
+
+    if (!allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    next();
+  };
+};
 
 // ========================================
 // Root API
@@ -218,6 +294,79 @@ app.get("/api/db-test", async (req, res, next) => {
     next(error);
   }
 });
+
+// ========================================
+// Protected API - Any Authenticated User
+// ========================================
+
+app.get("/api/protected", verifySession, verifyNotBlocked, (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "Authentication verified successfully.",
+    data: {
+      user: {
+        id: req.user.id,
+        name: req.user.name,
+        email: req.user.email,
+        role: req.user.role,
+      },
+    },
+  });
+});
+
+// ========================================
+// Customer Protected API
+// ========================================
+
+app.get(
+  "/api/customer/test",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  (req, res) => {
+    res.status(200).json({
+      success: true,
+      message: "Customer access granted.",
+      role: req.user.role,
+    });
+  },
+);
+
+// ========================================
+// Vendor Protected API
+// ========================================
+
+app.get(
+  "/api/vendor/test",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  (req, res) => {
+    res.status(200).json({
+      success: true,
+      message: "Vendor access granted.",
+      role: req.user.role,
+    });
+  },
+);
+
+// ========================================
+// Admin Protected API
+// ========================================
+
+app.get(
+  "/api/admin/test",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  (req, res) => {
+    res.status(200).json({
+      success: true,
+      message: "Admin access granted.",
+      role: req.user.role,
+    });
+  },
+);
 
 // ========================================
 // 404 Handler
@@ -293,10 +442,10 @@ async function startServer() {
 
     console.log("MongoDB connected successfully.");
 
-    // Initialize BetterAuth after database connection
+    // Initialize BetterAuth
     initializeAuth();
 
-    // Start Express server
+    // Start Express Server
     server = app.listen(PORT, () => {
       console.log("--------------------------------------");
       console.log("          PIZZAHUB API SERVER");
