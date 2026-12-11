@@ -92,6 +92,27 @@ function initializeAuth() {
           defaultValue: false,
           input: false,
         },
+
+        // Vendor-only business profile field (updated via profile API)
+        businessName: {
+          type: "string",
+          required: false,
+          input: false,
+        },
+
+        // Server-controlled subscription fields
+        subscriptionPlan: {
+          type: ["free", "premium"],
+          required: false,
+          defaultValue: "free",
+          input: false,
+        },
+
+        subscriptionExpiresAt: {
+          type: "date",
+          required: false,
+          input: false,
+        },
       },
     },
 
@@ -188,6 +209,9 @@ const userProjection = {
   emailVerified: 1,
   role: 1,
   isBlocked: 1,
+  businessName: 1,
+  subscriptionPlan: 1,
+  subscriptionExpiresAt: 1,
   createdAt: 1,
   updatedAt: 1,
 };
@@ -232,6 +256,9 @@ function formatUser(user) {
     emailVerified: user.emailVerified === true,
     role: user.role || "customer",
     isBlocked: user.isBlocked === true,
+    businessName: user.businessName ?? null,
+    subscriptionPlan: user.subscriptionPlan === "premium" ? "premium" : "free",
+    subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
   };
@@ -402,6 +429,168 @@ app.get("/api/protected", verifySession, verifyNotBlocked, (req, res) => {
     },
   });
 });
+
+// ========================================
+// 15A. USER PROFILE API
+// GET    /api/profile  - current user's safe profile
+// PATCH  /api/profile  - update name / businessName (vendor only)
+// ========================================
+
+const PROFILE_PROTECTED_FIELDS = [
+  "role",
+  "isBlocked",
+  "subscriptionPlan",
+  "subscriptionExpiresAt",
+];
+
+const PROFILE_ALLOWED_FIELDS = ["name", "businessName"];
+
+app.get("/api/profile", verifySession, verifyNotBlocked, (req, res) => {
+  res.status(200).json({
+    success: true,
+    data: {
+      user: req.user,
+    },
+  });
+});
+
+app.patch(
+  "/api/profile",
+  verifySession,
+  verifyNotBlocked,
+  async (req, res, next) => {
+    try {
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Request body must be a JSON object.",
+        });
+      }
+
+      // Reject protected and unknown fields (never silently ignore them)
+      for (const field of Object.keys(body)) {
+        if (PROFILE_PROTECTED_FIELDS.includes(field)) {
+          return res.status(400).json({
+            success: false,
+            message: `Field "${field}" cannot be updated.`,
+          });
+        }
+
+        if (!PROFILE_ALLOWED_FIELDS.includes(field)) {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown field "${field}".`,
+          });
+        }
+      }
+
+      const updates = {};
+
+      if ("name" in body) {
+        if (typeof body.name !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Name must be a string.",
+          });
+        }
+
+        const name = body.name.trim();
+
+        if (name.length < 2) {
+          return res.status(400).json({
+            success: false,
+            message: "Name must contain at least 2 characters.",
+          });
+        }
+
+        if (name.length > 80) {
+          return res.status(400).json({
+            success: false,
+            message: "Name must not exceed 80 characters.",
+          });
+        }
+
+        updates.name = name;
+      }
+
+      if ("businessName" in body) {
+        // Business information is vendor-only
+        if (req.user.role !== "vendor") {
+          return res.status(400).json({
+            success: false,
+            message: "Only vendor accounts can update businessName.",
+          });
+        }
+
+        if (body.businessName === null) {
+          updates.businessName = null;
+        } else if (typeof body.businessName !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "businessName must be a string.",
+          });
+        } else {
+          const businessName = body.businessName.trim();
+
+          if (businessName.length > 120) {
+            return res.status(400).json({
+              success: false,
+              message: "businessName must not exceed 120 characters.",
+            });
+          }
+
+          // Empty string clears the business name
+          updates.businessName = businessName === "" ? null : businessName;
+        }
+      }
+
+      if (Object.keys(updates).length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "No updatable fields provided.",
+        });
+      }
+
+      // Identity comes from the session, never from the client.
+      // Only name/businessName are written - subscription data is untouched.
+      const updateResult = await db.collection("user").updateOne(
+        buildUserIdFilter(req.user.id),
+        {
+          $set: {
+            ...updates,
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (updateResult.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "User not found.",
+        });
+      }
+
+      const updatedUser = await db.collection("user").findOne(
+        buildUserIdFilter(req.user.id),
+        {
+          projection: userProjection,
+        },
+      );
+
+      res.status(200).json({
+        success: true,
+        message: "Profile updated successfully.",
+        data: {
+          user: formatUser(updatedUser),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 // ========================================
 // 16. CUSTOMER PROTECTED API
