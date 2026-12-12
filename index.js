@@ -6,6 +6,7 @@ import helmet from "helmet";
 import morgan from "morgan";
 
 import { MongoClient, ObjectId } from "mongodb";
+import Stripe from "stripe";
 
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
@@ -63,6 +64,17 @@ function initializeAuth() {
     secret: BETTER_AUTH_SECRET,
 
     trustedOrigins: [CLIENT_URL],
+
+    // Google OAuth only when credentials are configured
+    socialProviders:
+      process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+        ? {
+            google: {
+              clientId: process.env.GOOGLE_CLIENT_ID,
+              clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+            },
+          }
+        : undefined,
 
     database: mongodbAdapter(db, {
       client,
@@ -185,6 +197,14 @@ app.all("/api/auth/*splat", (req, res, next) => {
   return toNodeHandler(auth)(req, res, next);
 });
 
+// Stripe webhook MUST use the raw body for signature verification,
+// so it is registered before express.json().
+app.post(
+  "/api/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  handleStripeWebhook,
+);
+
 // ========================================
 // 7. BODY PARSERS
 // ========================================
@@ -265,7 +285,7 @@ function formatUser(user) {
 }
 
 // Format Menu Item Response
-function formatMenuItem(item) {
+function formatMenuItem(item, vendorInfo = null) {
   return {
     id: String(item._id),
     vendorId: String(item.vendorId),
@@ -273,13 +293,63 @@ function formatMenuItem(item) {
     description: item.description,
     price: item.price,
     category: item.category,
+    location: item.location ?? null,
     imageUrl: item.imageUrl,
     status: item.status,
     isActive: item.isActive === true,
     rejectionReason: item.rejectionReason ?? null,
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
+    ...(vendorInfo ? { vendor: vendorInfo } : {}),
   };
+}
+
+// Attach a public vendor summary (name / business / premium flag)
+async function withVendorInfo(items) {
+  if (!items.length) {
+    return items.map((item) => formatMenuItem(item));
+  }
+
+  const vendorIds = [...new Set(items.map((item) => String(item.vendorId)))];
+  const or = [];
+
+  for (const id of vendorIds) {
+    or.push(id);
+    if (/^[0-9a-fA-F]{24}$/.test(id)) {
+      or.push(new ObjectId(id));
+    }
+  }
+
+  const vendors = await db
+    .collection("user")
+    .find(
+      { _id: { $in: or } },
+      {
+        projection: {
+          name: 1,
+          businessName: 1,
+          subscriptionPlan: 1,
+          subscriptionExpiresAt: 1,
+        },
+      },
+    )
+    .toArray();
+
+  const byId = new Map(
+    vendors.map((vendor) => [
+      String(vendor._id),
+      {
+        id: String(vendor._id),
+        name: vendor.name,
+        businessName: vendor.businessName ?? null,
+        isPremium: hasActivePremiumPlan(vendor),
+      },
+    ]),
+  );
+
+  return items.map((item) =>
+    formatMenuItem(item, byId.get(String(item.vendorId)) ?? null),
+  );
 }
 
 // Premium only when plan is premium and not expired (null expiry = no expiry)
@@ -320,7 +390,14 @@ async function withVendorApprovalLock(vendorId, fn) {
   }
 }
 
-const MENU_ITEM_FIELDS = ["name", "description", "price", "category", "imageUrl"];
+const MENU_ITEM_FIELDS = [
+  "name",
+  "description",
+  "price",
+  "category",
+  "location",
+  "imageUrl",
+];
 
 const MENU_ITEM_PROTECTED_FIELDS = [
   "vendorId",
@@ -373,6 +450,13 @@ function normalizeMenuField(field, value) {
     }
     if (trimmed.length > 60) {
       return { error: "Category must not exceed 60 characters." };
+    }
+  } else if (field === "location") {
+    if (trimmed.length < 1) {
+      return { error: "Location is required." };
+    }
+    if (trimmed.length > 80) {
+      return { error: "Location must not exceed 80 characters." };
     }
   } else if (field === "imageUrl") {
     let url = null;
@@ -461,7 +545,33 @@ const verifySession = async (req, res, next) => {
       headers: fromNodeHeaders(req.headers),
     });
 
-    if (!session || !session.user?.id) {
+    let sessionUserId = session?.user?.id;
+    let sessionData = session?.session;
+
+    // Bearer-token fallback: "Authorization: Bearer <session token>"
+    // resolved against the BetterAuth session collection (token verify).
+    if (!sessionUserId) {
+      const authHeader = req.headers.authorization;
+
+      if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+        const token = authHeader.slice(7).trim();
+
+        if (token) {
+          const tokenSession = await db.collection("session").findOne({ token });
+
+          if (
+            tokenSession &&
+            (!tokenSession.expiresAt ||
+              new Date(tokenSession.expiresAt).getTime() > Date.now())
+          ) {
+            sessionUserId = String(tokenSession.userId);
+            sessionData = tokenSession;
+          }
+        }
+      }
+    }
+
+    if (!sessionUserId) {
       return res.status(401).json({
         success: false,
         message: "Unauthorized. Please login first.",
@@ -470,7 +580,7 @@ const verifySession = async (req, res, next) => {
 
     // Get latest User information from MongoDB
     const currentUser = await db.collection("user").findOne(
-      buildUserIdFilter(session.user.id),
+      buildUserIdFilter(sessionUserId),
       {
         projection: userProjection,
       },
@@ -486,7 +596,7 @@ const verifySession = async (req, res, next) => {
     // Attach User and Session to Request
     req.user = formatUser(currentUser);
 
-    req.session = session.session;
+    req.session = sessionData;
 
     next();
   } catch (error) {
@@ -1805,6 +1915,39 @@ app.get("/api/menu", async (req, res, next) => {
       });
     }
 
+    const location = req.query.location;
+
+    if (
+      location !== undefined &&
+      (typeof location !== "string" || location.length > 80)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid location value.",
+      });
+    }
+
+    const sort = req.query.sort ?? "newest";
+
+    if (
+      typeof sort !== "string" ||
+      !["newest", "oldest", "price_asc", "price_desc"].includes(sort)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid sort value.",
+      });
+    }
+
+    const sortSpec =
+      sort === "price_asc"
+        ? { price: 1, _id: -1 }
+        : sort === "price_desc"
+          ? { price: -1, _id: -1 }
+          : sort === "oldest"
+            ? { createdAt: 1, _id: 1 }
+            : { createdAt: -1, _id: -1 };
+
     const filter = {
       status: "approved",
       isActive: true,
@@ -1812,6 +1955,10 @@ app.get("/api/menu", async (req, res, next) => {
 
     if (category && category.trim()) {
       filter.category = category.trim();
+    }
+
+    if (location && location.trim()) {
+      filter.location = new RegExp(escapeRegex(location.trim()), "i");
     }
 
     if (search.trim()) {
@@ -1830,7 +1977,7 @@ app.get("/api/menu", async (req, res, next) => {
       db
         .collection("menuItems")
         .find(filter)
-        .sort({ createdAt: -1, _id: -1 })
+        .sort(sortSpec)
         .skip(skip)
         .limit(limit)
         .toArray(),
@@ -1842,7 +1989,7 @@ app.get("/api/menu", async (req, res, next) => {
       success: true,
       message: "Menu items retrieved successfully.",
       data: {
-        items: items.map(formatMenuItem),
+        items: await withVendorInfo(items),
 
         pagination: {
           currentPage: page,
@@ -1882,17 +2029,1756 @@ app.get("/api/menu/:itemId", async (req, res, next) => {
       });
     }
 
+    const [enrichedItem] = await withVendorInfo([item]);
+
     res.status(200).json({
       success: true,
       message: "Menu item retrieved successfully.",
       data: {
-        item: formatMenuItem(item),
+        item: enrichedItem,
       },
     });
   } catch (error) {
     next(error);
   }
 });
+
+// ========================================
+// 22D. ORDERS
+// ========================================
+
+function toObjectIdIfHex(id) {
+  return typeof id === "string" && /^[0-9a-fA-F]{24}$/.test(id)
+    ? new ObjectId(id)
+    : id;
+}
+
+function formatOrder(order) {
+  return {
+    id: String(order._id),
+    itemId: String(order.itemId),
+    vendorId: String(order.vendorId),
+    customerId: String(order.customerId),
+    itemName: order.itemName,
+    itemImageUrl: order.itemImageUrl,
+    vendorName: order.vendorName,
+    customerName: order.customerName,
+    customerEmail: order.customerEmail,
+    deliveryDate: order.deliveryDate,
+    deliveryAddress: order.deliveryAddress,
+    message: order.message ?? "",
+    status: order.status,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+  };
+}
+
+function parseOrderStatusFilter(query) {
+  const status = query.status;
+
+  if (
+    status !== undefined &&
+    (typeof status !== "string" ||
+      !["pending", "accepted", "rejected", "cancelled"].includes(status))
+  ) {
+    return { error: "Invalid status filter." };
+  }
+
+  return { status };
+}
+
+// Place an order (customer only; item must be approved + active)
+app.post(
+  "/api/orders",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Request body must be a JSON object.",
+        });
+      }
+
+      const ORDER_PROTECTED_FIELDS = [
+        "vendorId",
+        "customerId",
+        "status",
+        "itemName",
+        "itemImageUrl",
+        "vendorName",
+        "customerName",
+        "customerEmail",
+        "createdAt",
+        "updatedAt",
+        "_id",
+        "id",
+      ];
+      const ORDER_ALLOWED_FIELDS = [
+        "itemId",
+        "deliveryDate",
+        "deliveryAddress",
+        "message",
+      ];
+
+      for (const field of Object.keys(body)) {
+        if (ORDER_PROTECTED_FIELDS.includes(field)) {
+          return res.status(400).json({
+            success: false,
+            message: `Field "${field}" is not allowed.`,
+          });
+        }
+        if (!ORDER_ALLOWED_FIELDS.includes(field)) {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown field "${field}".`,
+          });
+        }
+      }
+
+      const { itemId, deliveryDate, deliveryAddress, message } = body;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      if (typeof deliveryDate !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Delivery date must be a valid date.",
+        });
+      }
+
+      const parsedDate = new Date(deliveryDate);
+
+      if (Number.isNaN(parsedDate.getTime())) {
+        return res.status(400).json({
+          success: false,
+          message: "Delivery date must be a valid date.",
+        });
+      }
+
+      const deliveryDay = parsedDate.toISOString().slice(0, 10);
+      const todayUtc = new Date().toISOString().slice(0, 10);
+
+      if (deliveryDay < todayUtc) {
+        return res.status(400).json({
+          success: false,
+          message: "Delivery date must be today or in the future.",
+        });
+      }
+
+      const normalizedDeliveryDate = new Date(`${deliveryDay}T00:00:00.000Z`);
+
+      if (typeof deliveryAddress !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Delivery address must be a string.",
+        });
+      }
+
+      const address = deliveryAddress.trim();
+
+      if (address.length < 5 || address.length > 300) {
+        return res.status(400).json({
+          success: false,
+          message: "Delivery address must be between 5 and 300 characters.",
+        });
+      }
+
+      let orderMessage = "";
+
+      if (message !== undefined) {
+        if (typeof message !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Message must be a string.",
+          });
+        }
+
+        orderMessage = message.trim();
+
+        if (orderMessage.length > 500) {
+          return res.status(400).json({
+            success: false,
+            message: "Message must not exceed 500 characters.",
+          });
+        }
+      }
+
+      const item = await db.collection("menuItems").findOne({
+        ...buildUserIdFilter(itemId),
+        status: "approved",
+        isActive: true,
+      });
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      // A vendor must not order their own item
+      if (String(item.vendorId) === String(req.user.id)) {
+        return res.status(400).json({
+          success: false,
+          message: "You cannot order your own menu item.",
+        });
+      }
+
+      // Prevent duplicate active orders for same item + delivery date
+      const duplicate = await db.collection("orders").findOne({
+        ...buildUserIdFilter(req.user.id, "customerId"),
+        ...buildUserIdFilter(itemId, "itemId"),
+        deliveryDate: {
+          $gte: normalizedDeliveryDate,
+          $lt: new Date(normalizedDeliveryDate.getTime() + 86400000),
+        },
+        status: { $in: ["pending", "accepted"] },
+      });
+
+      if (duplicate) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "You already have an active order for this item on the selected delivery date.",
+        });
+      }
+
+      const vendorDoc = await db
+        .collection("user")
+        .findOne(buildUserIdFilter(item.vendorId));
+
+      const now = new Date();
+
+      const result = await db.collection("orders").insertOne({
+        itemId: toObjectIdIfHex(String(item._id)),
+        vendorId: item.vendorId,
+        customerId: toObjectIdIfHex(req.user.id),
+        itemName: item.name,
+        itemImageUrl: item.imageUrl,
+        vendorName: vendorDoc
+          ? vendorDoc.businessName || vendorDoc.name
+          : "Unknown vendor",
+        customerName: req.user.name,
+        customerEmail: req.user.email,
+        deliveryDate: normalizedDeliveryDate,
+        deliveryAddress: address,
+        message: orderMessage,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const created = await db
+        .collection("orders")
+        .findOne({ _id: result.insertedId });
+
+      res.status(201).json({
+        success: true,
+        message: "Order placed successfully.",
+        data: {
+          order: formatOrder(created),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Customer: my orders
+app.get(
+  "/api/customer/orders",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const statusFilter = parseOrderStatusFilter(req.query);
+
+      if (statusFilter.error) {
+        return res.status(400).json({
+          success: false,
+          message: statusFilter.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+
+      const filter = {
+        ...buildUserIdFilter(req.user.id, "customerId"),
+      };
+
+      if (statusFilter.status) {
+        filter.status = statusFilter.status;
+      }
+
+      const skip = (page - 1) * limit;
+
+      const [orders, totalOrders] = await Promise.all([
+        db
+          .collection("orders")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("orders").countDocuments(filter),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Orders retrieved successfully.",
+        data: {
+          orders: orders.map(formatOrder),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalOrders,
+            totalPages: Math.ceil(totalOrders / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Customer: single own order
+app.get(
+  "/api/customer/orders/:orderId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const orderId = req.params.orderId;
+
+      if (!isValidUserId(orderId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      const order = await db.collection("orders").findOne({
+        ...buildUserIdFilter(orderId),
+        ...buildUserIdFilter(req.user.id, "customerId"),
+      });
+
+      if (!order) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Order retrieved successfully.",
+        data: {
+          order: formatOrder(order),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Customer: cancel own pending order
+app.patch(
+  "/api/customer/orders/:orderId/cancel",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const orderId = req.params.orderId;
+
+      if (!isValidUserId(orderId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      const body = req.body ?? {};
+
+      if (
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).length > 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Cancel request must not contain any fields.",
+        });
+      }
+
+      const ownFilter = {
+        ...buildUserIdFilter(orderId),
+        ...buildUserIdFilter(req.user.id, "customerId"),
+      };
+
+      const order = await db.collection("orders").findOne(ownFilter);
+
+      if (!order) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found.",
+        });
+      }
+
+      if (order.status !== "pending") {
+        return res.status(409).json({
+          success: false,
+          message: "Only pending orders can be cancelled.",
+        });
+      }
+
+      const updateResult = await db.collection("orders").updateOne(
+        { ...ownFilter, status: "pending" },
+        {
+          $set: {
+            status: "cancelled",
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (updateResult.matchedCount === 0) {
+        return res.status(409).json({
+          success: false,
+          message: "Order could not be cancelled.",
+        });
+      }
+
+      const updatedOrder = await db.collection("orders").findOne(ownFilter);
+
+      res.status(200).json({
+        success: true,
+        message: "Order cancelled successfully.",
+        data: {
+          order: formatOrder(updatedOrder),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Vendor: incoming orders
+app.get(
+  "/api/vendor/orders",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const statusFilter = parseOrderStatusFilter(req.query);
+
+      if (statusFilter.error) {
+        return res.status(400).json({
+          success: false,
+          message: statusFilter.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+
+      const filter = {
+        ...buildUserIdFilter(req.user.id, "vendorId"),
+      };
+
+      if (statusFilter.status) {
+        filter.status = statusFilter.status;
+      }
+
+      const skip = (page - 1) * limit;
+
+      const [orders, totalOrders] = await Promise.all([
+        db
+          .collection("orders")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("orders").countDocuments(filter),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Orders retrieved successfully.",
+        data: {
+          orders: orders.map(formatOrder),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalOrders,
+            totalPages: Math.ceil(totalOrders / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Vendor: single own order
+app.get(
+  "/api/vendor/orders/:orderId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const orderId = req.params.orderId;
+
+      if (!isValidUserId(orderId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      const order = await db.collection("orders").findOne({
+        ...buildUserIdFilter(orderId),
+        ...buildUserIdFilter(req.user.id, "vendorId"),
+      });
+
+      if (!order) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Order retrieved successfully.",
+        data: {
+          order: formatOrder(order),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Vendor: accept or reject a pending order (once only)
+app.patch(
+  "/api/vendor/orders/:orderId/status",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const orderId = req.params.orderId;
+
+      if (!isValidUserId(orderId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Request body must be a JSON object.",
+        });
+      }
+
+      for (const field of Object.keys(body)) {
+        if (field !== "status") {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown field "${field}".`,
+          });
+        }
+      }
+
+      const { status } = body;
+
+      if (status !== "accepted" && status !== "rejected") {
+        return res.status(400).json({
+          success: false,
+          message: "Status must be accepted or rejected.",
+        });
+      }
+
+      const ownFilter = {
+        ...buildUserIdFilter(orderId),
+        ...buildUserIdFilter(req.user.id, "vendorId"),
+      };
+
+      const order = await db.collection("orders").findOne(ownFilter);
+
+      if (!order) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found.",
+        });
+      }
+
+      if (order.status !== "pending") {
+        return res.status(409).json({
+          success: false,
+          message: "Order has already been reviewed.",
+        });
+      }
+
+      const updateResult = await db.collection("orders").updateOne(
+        { ...ownFilter, status: "pending" },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (updateResult.matchedCount === 0) {
+        return res.status(409).json({
+          success: false,
+          message: "Order could not be updated.",
+        });
+      }
+
+      const updatedOrder = await db.collection("orders").findOne(ownFilter);
+
+      res.status(200).json({
+        success: true,
+        message: `Order ${status} successfully.`,
+        data: {
+          order: formatOrder(updatedOrder),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ========================================
+// 22E. REVIEWS & FAVORITES (optional features)
+// ========================================
+
+function formatReview(review) {
+  return {
+    id: String(review._id),
+    itemId: String(review.itemId),
+    customerId: String(review.customerId),
+    customerName: review.customerName,
+    customerImage: review.customerImage ?? null,
+    rating: review.rating,
+    comment: review.comment ?? "",
+    createdAt: review.createdAt,
+    updatedAt: review.updatedAt,
+  };
+}
+
+// Create or update my review for a menu item (customer only)
+app.post(
+  "/api/menu/:itemId/reviews",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Request body must be a JSON object.",
+        });
+      }
+
+      for (const field of Object.keys(body)) {
+        if (!["rating", "comment"].includes(field)) {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown field "${field}".`,
+          });
+        }
+      }
+
+      const { rating, comment } = body;
+
+      if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+        return res.status(400).json({
+          success: false,
+          message: "Rating must be an integer between 1 and 5.",
+        });
+      }
+
+      let reviewComment = "";
+
+      if (comment !== undefined) {
+        if (typeof comment !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Comment must be a string.",
+          });
+        }
+
+        reviewComment = comment.trim();
+
+        if (reviewComment.length > 1000) {
+          return res.status(400).json({
+            success: false,
+            message: "Comment must not exceed 1000 characters.",
+          });
+        }
+      }
+
+      const item = await db.collection("menuItems").findOne({
+        ...buildUserIdFilter(itemId),
+        status: "approved",
+        isActive: true,
+      });
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const existing = await db.collection("reviews").findOne({
+        ...buildUserIdFilter(itemId, "itemId"),
+        ...buildUserIdFilter(req.user.id, "customerId"),
+      });
+
+      const now = new Date();
+
+      if (existing) {
+        await db.collection("reviews").updateOne(
+          { _id: existing._id },
+          {
+            $set: {
+              rating,
+              comment: reviewComment,
+              updatedAt: now,
+            },
+          },
+        );
+
+        const updated = await db
+          .collection("reviews")
+          .findOne({ _id: existing._id });
+
+        return res.status(200).json({
+          success: true,
+          message: "Review updated successfully.",
+          data: {
+            review: formatReview(updated),
+          },
+        });
+      }
+
+      const result = await db.collection("reviews").insertOne({
+        itemId: toObjectIdIfHex(String(item._id)),
+        customerId: toObjectIdIfHex(req.user.id),
+        customerName: req.user.name,
+        customerImage: req.user.image ?? null,
+        rating,
+        comment: reviewComment,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const created = await db
+        .collection("reviews")
+        .findOne({ _id: result.insertedId });
+
+      res.status(201).json({
+        success: true,
+        message: "Review created successfully.",
+        data: {
+          review: formatReview(created),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// List reviews for a menu item (public, with rating summary)
+app.get("/api/menu/:itemId/reviews", async (req, res, next) => {
+  try {
+    const itemId = req.params.itemId;
+
+    if (!isValidUserId(itemId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    const pagination = parseMenuPagination(req.query);
+
+    if (pagination.error) {
+      return res.status(400).json({
+        success: false,
+        message: pagination.error,
+      });
+    }
+
+    const { page, limit } = pagination;
+
+    const item = await db.collection("menuItems").findOne({
+      ...buildUserIdFilter(itemId),
+      status: "approved",
+      isActive: true,
+    });
+
+    if (!item) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found.",
+      });
+    }
+
+    const filter = buildUserIdFilter(itemId, "itemId");
+    const skip = (page - 1) * limit;
+
+    const [reviews, totalReviews, summaryRows] = await Promise.all([
+      db
+        .collection("reviews")
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+
+      db.collection("reviews").countDocuments(filter),
+
+      db
+        .collection("reviews")
+        .aggregate([
+          { $match: filter },
+          {
+            $group: {
+              _id: null,
+              avgRating: { $avg: "$rating" },
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const summary = summaryRows[0];
+
+    res.status(200).json({
+      success: true,
+      message: "Reviews retrieved successfully.",
+      data: {
+        reviews: reviews.map(formatReview),
+
+        summary: {
+          averageRating: summary
+            ? Math.round(summary.avgRating * 10) / 10
+            : 0,
+          totalReviews: summary ? summary.count : 0,
+        },
+
+        pagination: {
+          currentPage: page,
+          perPage: limit,
+          totalReviews,
+          totalPages: Math.ceil(totalReviews / limit),
+        },
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Delete my own review (customer only)
+app.delete(
+  "/api/menu/:itemId/reviews/:reviewId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const { itemId, reviewId } = req.params;
+
+      if (!isValidUserId(itemId) || !isValidUserId(reviewId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid ID.",
+        });
+      }
+
+      const deleteResult = await db.collection("reviews").deleteOne({
+        ...buildUserIdFilter(reviewId),
+        ...buildUserIdFilter(itemId, "itemId"),
+        ...buildUserIdFilter(req.user.id, "customerId"),
+      });
+
+      if (deleteResult.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Review not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Review deleted successfully.",
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Add a menu item to my favorites (customer only)
+app.post(
+  "/api/customer/favorites",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Request body must be a JSON object.",
+        });
+      }
+
+      for (const field of Object.keys(body)) {
+        if (field !== "itemId") {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown field "${field}".`,
+          });
+        }
+      }
+
+      const { itemId } = body;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const item = await db.collection("menuItems").findOne({
+        ...buildUserIdFilter(itemId),
+        status: "approved",
+        isActive: true,
+      });
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const existing = await db.collection("favorites").findOne({
+        ...buildUserIdFilter(req.user.id, "customerId"),
+        ...buildUserIdFilter(itemId, "itemId"),
+      });
+
+      if (existing) {
+        return res.status(200).json({
+          success: true,
+          message: "Menu item is already in favorites.",
+          data: {
+            item: formatMenuItem(item),
+          },
+        });
+      }
+
+      await db.collection("favorites").insertOne({
+        customerId: toObjectIdIfHex(req.user.id),
+        itemId: toObjectIdIfHex(String(item._id)),
+        createdAt: new Date(),
+      });
+
+      res.status(201).json({
+        success: true,
+        message: "Added to favorites.",
+        data: {
+          item: formatMenuItem(item),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Remove a menu item from my favorites (customer only)
+app.delete(
+  "/api/customer/favorites/:itemId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const deleteResult = await db.collection("favorites").deleteOne({
+        ...buildUserIdFilter(req.user.id, "customerId"),
+        ...buildUserIdFilter(itemId, "itemId"),
+      });
+
+      if (deleteResult.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Favorite not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Removed from favorites.",
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// List my favorites (only currently approved + active items)
+app.get(
+  "/api/customer/favorites",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+      const filter = buildUserIdFilter(req.user.id, "customerId");
+      const skip = (page - 1) * limit;
+
+      const [favorites, totalFavorites] = await Promise.all([
+        db
+          .collection("favorites")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("favorites").countDocuments(filter),
+      ]);
+
+      const itemIds = favorites.map((fav) => String(fav.itemId));
+      const or = [];
+
+      for (const id of itemIds) {
+        or.push(id);
+        if (/^[0-9a-fA-F]{24}$/.test(id)) {
+          or.push(new ObjectId(id));
+        }
+      }
+
+      const items =
+        or.length === 0
+          ? []
+          : await db
+              .collection("menuItems")
+              .find({
+                _id: { $in: or },
+                status: "approved",
+                isActive: true,
+              })
+              .toArray();
+
+      const byId = new Map(items.map((item) => [String(item._id), item]));
+      const ordered = favorites
+        .map((fav) => byId.get(String(fav.itemId)))
+        .filter(Boolean);
+
+      res.status(200).json({
+        success: true,
+        message: "Favorites retrieved successfully.",
+        data: {
+          items: await withVendorInfo(ordered),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalFavorites,
+            totalPages: Math.ceil(totalFavorites / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ========================================
+// 22F. DASHBOARD STATISTICS
+// ========================================
+
+app.get(
+  "/api/vendor/stats",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const vendorFilter = buildUserIdFilter(req.user.id, "vendorId");
+      const orderVendorFilter = buildUserIdFilter(req.user.id, "vendorId");
+
+      const [
+        totalMenuItems,
+        activeMenuItems,
+        pendingMenuItems,
+        pendingOrders,
+        acceptedOrders,
+      ] = await Promise.all([
+        db.collection("menuItems").countDocuments(vendorFilter),
+
+        db.collection("menuItems").countDocuments({
+          ...vendorFilter,
+          status: "approved",
+          isActive: true,
+        }),
+
+        db.collection("menuItems").countDocuments({
+          ...vendorFilter,
+          status: "pending",
+        }),
+
+        db.collection("orders").countDocuments({
+          ...orderVendorFilter,
+          status: "pending",
+        }),
+
+        db.collection("orders").countDocuments({
+          ...orderVendorFilter,
+          status: "accepted",
+        }),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Vendor statistics retrieved successfully.",
+        data: {
+          totalMenuItems,
+          activeMenuItems,
+          pendingMenuItems,
+          pendingOrders,
+          acceptedOrders,
+          subscriptionPlan: req.user.subscriptionPlan,
+          subscriptionExpiresAt: req.user.subscriptionExpiresAt,
+          isPremium: hasActivePremiumPlan(req.user),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/customer/stats",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("customer"),
+  async (req, res, next) => {
+    try {
+      const filter = buildUserIdFilter(req.user.id, "customerId");
+
+      const [totalOrders, pendingOrders, acceptedOrders, rejectedOrders, cancelledOrders] =
+        await Promise.all([
+          db.collection("orders").countDocuments(filter),
+
+          db.collection("orders").countDocuments({
+            ...filter,
+            status: "pending",
+          }),
+
+          db.collection("orders").countDocuments({
+            ...filter,
+            status: "accepted",
+          }),
+
+          db.collection("orders").countDocuments({
+            ...filter,
+            status: "rejected",
+          }),
+
+          db.collection("orders").countDocuments({
+            ...filter,
+            status: "cancelled",
+          }),
+        ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Customer statistics retrieved successfully.",
+        data: {
+          totalOrders,
+          pendingOrders,
+          acceptedOrders,
+          rejectedOrders,
+          cancelledOrders,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+app.get(
+  "/api/admin/stats",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  async (req, res, next) => {
+    try {
+      const [
+        totalUsers,
+        totalVendors,
+        totalCustomers,
+        totalAdmins,
+        totalMenuItems,
+        pendingMenuItems,
+        totalTransactions,
+        revenueRows,
+      ] = await Promise.all([
+        db.collection("user").countDocuments(),
+
+        db.collection("user").countDocuments({ role: "vendor" }),
+
+        db.collection("user").countDocuments({ role: "customer" }),
+
+        db.collection("user").countDocuments({ role: "admin" }),
+
+        db.collection("menuItems").countDocuments(),
+
+        db.collection("menuItems").countDocuments({ status: "pending" }),
+
+        db.collection("transactions").countDocuments(),
+
+        db
+          .collection("transactions")
+          .aggregate([
+            { $match: { status: "paid" } },
+            { $group: { _id: null, total: { $sum: "$amount" } } },
+          ])
+          .toArray(),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Admin statistics retrieved successfully.",
+        data: {
+          totalUsers,
+          totalVendors,
+          totalCustomers,
+          totalAdmins,
+          totalMenuItems,
+          pendingMenuItems,
+          totalTransactions,
+          totalRevenue: revenueRows[0] ? revenueRows[0].total : 0,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ========================================
+// 22G. SUBSCRIPTION & STRIPE
+// Premium is activated ONLY by the verified webhook below.
+// ========================================
+
+let stripeClient = null;
+
+function getStripeClient() {
+  if (!process.env.STRIPE_SECRET_KEY) {
+    return null;
+  }
+
+  if (!stripeClient) {
+    stripeClient = new Stripe(process.env.STRIPE_SECRET_KEY);
+  }
+
+  return stripeClient;
+}
+
+// Stripe webhook (raw body). Verifies signature, then activates Premium.
+async function handleStripeWebhook(req, res) {
+  const stripe = getStripeClient();
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+  if (!stripe || !webhookSecret) {
+    return res.status(503).json({
+      success: false,
+      message: "Stripe webhook is not configured on the server.",
+    });
+  }
+
+  const signature = req.headers["stripe-signature"];
+
+  if (!signature) {
+    return res.status(400).json({
+      success: false,
+      message: "Missing Stripe signature.",
+    });
+  }
+
+  let event;
+
+  try {
+    event = stripe.webhooks.constructEvent(req.body, signature, webhookSecret);
+  } catch {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid Stripe webhook signature.",
+    });
+  }
+
+  if (event.type !== "checkout.session.completed") {
+    return res.status(200).json({ received: true });
+  }
+
+  try {
+    const session = event.data.object;
+
+    if (session.payment_status !== "paid") {
+      return res.status(200).json({ received: true });
+    }
+
+    const userId =
+      session.metadata?.userId || session.client_reference_id || null;
+
+    if (!userId) {
+      return res.status(400).json({
+        success: false,
+        message: "Webhook session has no user metadata.",
+      });
+    }
+
+    // Idempotent: a re-delivered event must not double-record payment
+    const existing = await db
+      .collection("transactions")
+      .findOne({ stripeSessionId: session.id });
+
+    if (existing) {
+      return res.status(200).json({ received: true, duplicate: true });
+    }
+
+    await db.collection("transactions").insertOne({
+      vendorId: toObjectIdIfHex(String(userId)),
+      plan: "premium",
+      amount: (session.amount_total ?? 0) / 100,
+      currency: session.currency || "usd",
+      stripeSessionId: session.id,
+      stripeSubscriptionId: session.subscription || null,
+      status: "paid",
+      createdAt: new Date(),
+    });
+
+    // Extend from current expiry if Premium is still active, else from now
+    const vendor = await db
+      .collection("user")
+      .findOne(buildUserIdFilter(userId));
+
+    const now = new Date();
+    let base = now;
+
+    if (
+      vendor &&
+      vendor.subscriptionPlan === "premium" &&
+      vendor.subscriptionExpiresAt &&
+      new Date(vendor.subscriptionExpiresAt).getTime() > now.getTime()
+    ) {
+      base = new Date(vendor.subscriptionExpiresAt);
+    }
+
+    const newExpiry = new Date(base.getTime() + 30 * 86400000);
+
+    await db.collection("user").updateOne(buildUserIdFilter(userId), {
+      $set: {
+        subscriptionPlan: "premium",
+        subscriptionExpiresAt: newExpiry,
+        updatedAt: now,
+      },
+    });
+
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook processing error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Webhook processing failed.",
+    });
+  }
+}
+
+// Vendor: my subscription info + payment history
+app.get(
+  "/api/vendor/subscription",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+      const filter = buildUserIdFilter(req.user.id, "vendorId");
+      const skip = (page - 1) * limit;
+
+      const [transactions, totalTransactions] = await Promise.all([
+        db
+          .collection("transactions")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("transactions").countDocuments(filter),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Subscription retrieved successfully.",
+        data: {
+          subscriptionPlan: req.user.subscriptionPlan,
+          subscriptionExpiresAt: req.user.subscriptionExpiresAt,
+          isPremium: hasActivePremiumPlan(req.user),
+
+          transactions: transactions.map(formatTransaction),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalTransactions,
+            totalPages: Math.ceil(totalTransactions / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Vendor: create Stripe Checkout Session for Premium upgrade
+app.post(
+  "/api/vendor/subscription/checkout",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const stripe = getStripeClient();
+
+      if (!stripe) {
+        return res.status(503).json({
+          success: false,
+          message: "Stripe is not configured on the server.",
+        });
+      }
+
+      const lineItems = process.env.STRIPE_PRICE_ID
+        ? [{ price: process.env.STRIPE_PRICE_ID, quantity: 1 }]
+        : [
+            {
+              price_data: {
+                currency: "usd",
+                unit_amount:
+                  Number(process.env.STRIPE_PREMIUM_AMOUNT_CENTS) || 2900,
+                product_data: {
+                  name: "PizzaHub Premium Vendor Subscription",
+                },
+              },
+              quantity: 1,
+            },
+          ];
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        line_items: lineItems,
+        customer_email: req.user.email,
+        client_reference_id: req.user.id,
+        metadata: {
+          userId: req.user.id,
+          plan: "premium",
+        },
+        success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${CLIENT_URL}/payment/cancel`,
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "Checkout session created successfully.",
+        data: {
+          url: session.url,
+          sessionId: session.id,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+function formatTransaction(transaction, vendorInfo = null) {
+  return {
+    id: String(transaction._id),
+    vendorId: String(transaction.vendorId),
+    vendor: vendorInfo,
+    plan: transaction.plan,
+    amount: transaction.amount,
+    currency: transaction.currency,
+    stripeSessionId: transaction.stripeSessionId,
+    stripeSubscriptionId: transaction.stripeSubscriptionId ?? null,
+    status: transaction.status,
+    createdAt: transaction.createdAt,
+  };
+}
+
+// ========================================
+// 22H. ADMIN: MENU DELETE & TRANSACTIONS
+// ========================================
+
+app.delete(
+  "/api/admin/menu/:itemId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const deleteResult = await db
+        .collection("menuItems")
+        .deleteOne(buildUserIdFilter(itemId));
+
+      if (deleteResult.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Admin: payment transactions (read-only, with vendor info)
+app.get(
+  "/api/admin/transactions",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+      const status = req.query.status;
+
+      if (
+        status !== undefined &&
+        (typeof status !== "string" ||
+          !["paid", "pending", "failed", "refunded"].includes(status))
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid status filter.",
+        });
+      }
+
+      const filter = {};
+
+      if (status) {
+        filter.status = status;
+      }
+
+      const skip = (page - 1) * limit;
+
+      const [transactions, totalTransactions] = await Promise.all([
+        db
+          .collection("transactions")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("transactions").countDocuments(filter),
+      ]);
+
+      const vendorIds = [
+        ...new Set(transactions.map((tx) => String(tx.vendorId))),
+      ];
+      const or = [];
+
+      for (const id of vendorIds) {
+        or.push(id);
+        if (/^[0-9a-fA-F]{24}$/.test(id)) {
+          or.push(new ObjectId(id));
+        }
+      }
+
+      const vendors =
+        or.length === 0
+          ? []
+          : await db
+              .collection("user")
+              .find(
+                { _id: { $in: or } },
+                {
+                  projection: {
+                    name: 1,
+                    email: 1,
+                    businessName: 1,
+                  },
+                },
+              )
+              .toArray();
+
+      const byId = new Map(
+        vendors.map((vendor) => [
+          String(vendor._id),
+          {
+            id: String(vendor._id),
+            name: vendor.name,
+            email: vendor.email,
+            businessName: vendor.businessName ?? null,
+          },
+        ]),
+      );
+
+      res.status(200).json({
+        success: true,
+        message: "Transactions retrieved successfully.",
+        data: {
+          transactions: transactions.map((tx) =>
+            formatTransaction(tx, byId.get(String(tx.vendorId)) ?? null),
+          ),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalTransactions,
+            totalPages: Math.ceil(totalTransactions / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 // ========================================
 // 23. 404 HANDLER
