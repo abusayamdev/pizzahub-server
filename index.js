@@ -1435,6 +1435,48 @@ app.get(
   },
 );
 
+// Get own single menu item
+app.get(
+  "/api/vendor/menu/:itemId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const item = await db.collection("menuItems").findOne({
+        ...buildUserIdFilter(itemId),
+        ...buildUserIdFilter(req.user.id, "vendorId"),
+      });
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Menu item retrieved successfully.",
+        data: {
+          item: formatMenuItem(item),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
 // Update own menu item.
 // Approval policy: a material change (name, description, price, category
 // or imageUrl actually differs) sends the item back to pending review
