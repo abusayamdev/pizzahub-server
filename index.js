@@ -264,6 +264,186 @@ function formatUser(user) {
   };
 }
 
+// Format Menu Item Response
+function formatMenuItem(item) {
+  return {
+    id: String(item._id),
+    vendorId: String(item.vendorId),
+    name: item.name,
+    description: item.description,
+    price: item.price,
+    category: item.category,
+    imageUrl: item.imageUrl,
+    status: item.status,
+    isActive: item.isActive === true,
+    rejectionReason: item.rejectionReason ?? null,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+}
+
+// Premium only when plan is premium and not expired (null expiry = no expiry)
+function hasActivePremiumPlan(user) {
+  if (!user || user.subscriptionPlan !== "premium") {
+    return false;
+  }
+
+  if (!user.subscriptionExpiresAt) {
+    return true;
+  }
+
+  return new Date(user.subscriptionExpiresAt).getTime() > Date.now();
+}
+
+// Serialize approval operations per vendor within this process so that
+// concurrent approvals cannot both pass the free-plan limit check.
+const vendorApprovalLocks = new Map();
+
+async function withVendorApprovalLock(vendorId, fn) {
+  const key = String(vendorId);
+  const previous = vendorApprovalLocks.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  vendorApprovalLocks.set(key, chained);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (vendorApprovalLocks.get(key) === chained) {
+      vendorApprovalLocks.delete(key);
+    }
+  }
+}
+
+const MENU_ITEM_FIELDS = ["name", "description", "price", "category", "imageUrl"];
+
+const MENU_ITEM_PROTECTED_FIELDS = [
+  "vendorId",
+  "status",
+  "isActive",
+  "rejectionReason",
+  "createdAt",
+  "updatedAt",
+  "_id",
+  "id",
+];
+
+// Validate and normalize a single menu field value
+function normalizeMenuField(field, value) {
+  if (field === "price") {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+      return { error: "Price must be a positive number." };
+    }
+    if (value > 1000000) {
+      return { error: "Price is too large." };
+    }
+    return { value };
+  }
+
+  const label = field.charAt(0).toUpperCase() + field.slice(1);
+
+  if (typeof value !== "string") {
+    return { error: `${label} must be a string.` };
+  }
+
+  const trimmed = value.trim();
+
+  if (field === "name") {
+    if (trimmed.length < 2) {
+      return { error: "Name must contain at least 2 characters." };
+    }
+    if (trimmed.length > 120) {
+      return { error: "Name must not exceed 120 characters." };
+    }
+  } else if (field === "description") {
+    if (trimmed.length < 1) {
+      return { error: "Description is required." };
+    }
+    if (trimmed.length > 1000) {
+      return { error: "Description must not exceed 1000 characters." };
+    }
+  } else if (field === "category") {
+    if (trimmed.length < 1) {
+      return { error: "Category is required." };
+    }
+    if (trimmed.length > 60) {
+      return { error: "Category must not exceed 60 characters." };
+    }
+  } else if (field === "imageUrl") {
+    let url = null;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      url = null;
+    }
+    if (
+      trimmed.length < 1 ||
+      trimmed.length > 2048 ||
+      !url ||
+      (url.protocol !== "http:" && url.protocol !== "https:")
+    ) {
+      return { error: "imageUrl must be a valid http(s) URL." };
+    }
+  }
+
+  return { value: trimmed };
+}
+
+// Validate a create/update menu item body against the allowlist
+function validateMenuItemBody(body, { partial = false } = {}) {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return { error: "Request body must be a JSON object." };
+  }
+
+  for (const field of Object.keys(body)) {
+    if (MENU_ITEM_PROTECTED_FIELDS.includes(field)) {
+      return { error: `Field "${field}" is not allowed.` };
+    }
+    if (!MENU_ITEM_FIELDS.includes(field)) {
+      return { error: `Unknown field "${field}".` };
+    }
+  }
+
+  const values = {};
+
+  for (const field of MENU_ITEM_FIELDS) {
+    if (!(field in body)) {
+      if (!partial) {
+        return { error: `Field "${field}" is required.` };
+      }
+      continue;
+    }
+
+    const result = normalizeMenuField(field, body[field]);
+    if (result.error) {
+      return { error: result.error };
+    }
+    values[field] = result.value;
+  }
+
+  return { values };
+}
+
+// Shared page/limit validation for menu listing endpoints
+function parseMenuPagination(query) {
+  const page = Number(query.page ?? 1);
+  const limit = Number(query.limit ?? 10);
+
+  if (!Number.isInteger(page) || page < 1) {
+    return { error: "Page must be a positive integer." };
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return { error: "Limit must be between 1 and 50." };
+  }
+
+  return { page, limit };
+}
+
 // Escape Search Regex
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1036,6 +1216,683 @@ app.patch(
     }
   },
 );
+
+// ========================================
+// 22A. VENDOR: MENU ITEMS
+// Create (pending), list own, update own, delete own
+// ========================================
+
+// Create menu item
+app.post(
+  "/api/vendor/menu",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const { error, values } = validateMenuItemBody(req.body ?? {});
+
+      if (error) {
+        return res.status(400).json({
+          success: false,
+          message: error,
+        });
+      }
+
+      const vendorId = /^[0-9a-fA-F]{24}$/.test(req.user.id)
+        ? new ObjectId(req.user.id)
+        : req.user.id;
+
+      const now = new Date();
+
+      const result = await db.collection("menuItems").insertOne({
+        vendorId,
+        ...values,
+        status: "pending",
+        isActive: false,
+        rejectionReason: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const created = await db
+        .collection("menuItems")
+        .findOne({ _id: result.insertedId });
+
+      res.status(201).json({
+        success: true,
+        message: "Menu item created successfully.",
+        data: {
+          item: formatMenuItem(created),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// List own menu items
+app.get(
+  "/api/vendor/menu",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+      const filter = buildUserIdFilter(req.user.id, "vendorId");
+      const skip = (page - 1) * limit;
+
+      const [items, totalItems] = await Promise.all([
+        db
+          .collection("menuItems")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("menuItems").countDocuments(filter),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Menu items retrieved successfully.",
+        data: {
+          items: items.map(formatMenuItem),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalItems,
+            totalPages: Math.ceil(totalItems / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Update own menu item.
+// Approval policy: a material change (name, description, price, category
+// or imageUrl actually differs) sends the item back to pending review
+// and disables it until an admin approves it again.
+app.patch(
+  "/api/vendor/menu/:itemId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const { error, values } = validateMenuItemBody(req.body ?? {}, {
+        partial: true,
+      });
+
+      if (error) {
+        return res.status(400).json({
+          success: false,
+          message: error,
+        });
+      }
+
+      if (Object.keys(values).length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "No updatable fields provided.",
+        });
+      }
+
+      const ownerFilter = {
+        ...buildUserIdFilter(itemId),
+        ...buildUserIdFilter(req.user.id, "vendorId"),
+      };
+
+      const item = await db.collection("menuItems").findOne(ownerFilter);
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const materialChanged = MENU_ITEM_FIELDS.some(
+        (field) => field in values && values[field] !== item[field],
+      );
+
+      const updates = {
+        ...values,
+        updatedAt: new Date(),
+      };
+
+      if (materialChanged) {
+        updates.status = "pending";
+        updates.isActive = false;
+        updates.rejectionReason = null;
+      }
+
+      const updateResult = await db
+        .collection("menuItems")
+        .updateOne(ownerFilter, { $set: updates });
+
+      if (updateResult.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const updatedItem = await db.collection("menuItems").findOne(ownerFilter);
+
+      res.status(200).json({
+        success: true,
+        message: "Menu item updated successfully.",
+        data: {
+          item: formatMenuItem(updatedItem),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Delete own menu item
+app.delete(
+  "/api/vendor/menu/:itemId",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("vendor"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const ownerFilter = {
+        ...buildUserIdFilter(itemId),
+        ...buildUserIdFilter(req.user.id, "vendorId"),
+      };
+
+      const deleteResult = await db
+        .collection("menuItems")
+        .deleteOne(ownerFilter);
+
+      if (deleteResult.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ========================================
+// 22B. ADMIN: MENU APPROVAL
+// ========================================
+
+// List menu items (optional status filter + search)
+app.get(
+  "/api/admin/menu",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  async (req, res, next) => {
+    try {
+      const pagination = parseMenuPagination(req.query);
+
+      if (pagination.error) {
+        return res.status(400).json({
+          success: false,
+          message: pagination.error,
+        });
+      }
+
+      const { page, limit } = pagination;
+      const status = req.query.status;
+      const search = req.query.search ?? "";
+
+      if (
+        status !== undefined &&
+        (typeof status !== "string" ||
+          !["pending", "approved", "rejected"].includes(status))
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid status filter.",
+        });
+      }
+
+      if (typeof search !== "string" || search.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid search value.",
+        });
+      }
+
+      const filter = {};
+
+      if (status) {
+        filter.status = status;
+      }
+
+      if (search.trim()) {
+        const searchRegex = new RegExp(escapeRegex(search.trim()), "i");
+
+        filter.$or = [
+          { name: searchRegex },
+          { description: searchRegex },
+          { category: searchRegex },
+        ];
+      }
+
+      const skip = (page - 1) * limit;
+
+      const [items, totalItems] = await Promise.all([
+        db
+          .collection("menuItems")
+          .find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(limit)
+          .toArray(),
+
+        db.collection("menuItems").countDocuments(filter),
+      ]);
+
+      res.status(200).json({
+        success: true,
+        message: "Menu items retrieved successfully.",
+        data: {
+          items: items.map(formatMenuItem),
+
+          pagination: {
+            currentPage: page,
+            perPage: limit,
+            totalItems,
+            totalPages: Math.ceil(totalItems / limit),
+          },
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Approve a menu item (enforces the free-plan active limit)
+app.patch(
+  "/api/admin/menu/:itemId/approve",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const item = await db
+        .collection("menuItems")
+        .findOne(buildUserIdFilter(itemId));
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      if (item.status === "approved" && item.isActive === true) {
+        return res.status(200).json({
+          success: true,
+          message: "Menu item already approved.",
+          data: {
+            item: formatMenuItem(item),
+          },
+        });
+      }
+
+      // Serialize per vendor so concurrent approvals cannot both pass
+      // the free-plan limit check below.
+      const result = await withVendorApprovalLock(item.vendorId, async () => {
+        const vendor = await db
+          .collection("user")
+          .findOne(buildUserIdFilter(item.vendorId));
+
+        if (!vendor) {
+          return { status: 404, message: "Vendor not found." };
+        }
+
+        if (!hasActivePremiumPlan(vendor)) {
+          const activeCount = await db.collection("menuItems").countDocuments({
+            ...buildUserIdFilter(item.vendorId, "vendorId"),
+            status: "approved",
+            isActive: true,
+          });
+
+          if (activeCount >= 3) {
+            return {
+              status: 409,
+              message:
+                "Free plan limit reached: vendor already has 3 active menu items.",
+            };
+          }
+        }
+
+        const updateResult = await db
+          .collection("menuItems")
+          .updateOne(buildUserIdFilter(itemId), {
+            $set: {
+              status: "approved",
+              isActive: true,
+              rejectionReason: null,
+              updatedAt: new Date(),
+            },
+          });
+
+        if (updateResult.matchedCount === 0) {
+          return {
+            status: 409,
+            message: "Menu item could not be approved.",
+          };
+        }
+
+        const updatedItem = await db
+          .collection("menuItems")
+          .findOne(buildUserIdFilter(itemId));
+
+        return {
+          status: 200,
+          message: "Menu item approved successfully.",
+          item: updatedItem,
+        };
+      });
+
+      if (result.status !== 200) {
+        return res.status(result.status).json({
+          success: false,
+          message: result.message,
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: result.message,
+        data: {
+          item: formatMenuItem(result.item),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// Reject a menu item (data preserved, optional reason)
+app.patch(
+  "/api/admin/menu/:itemId/reject",
+  verifySession,
+  verifyNotBlocked,
+  verifyRole("admin"),
+  async (req, res, next) => {
+    try {
+      const itemId = req.params.itemId;
+
+      if (!isValidUserId(itemId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const body = req.body ?? {};
+
+      if (typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Request body must be a JSON object.",
+        });
+      }
+
+      for (const field of Object.keys(body)) {
+        if (field !== "reason") {
+          return res.status(400).json({
+            success: false,
+            message: `Unknown field "${field}".`,
+          });
+        }
+      }
+
+      let rejectionReason;
+
+      if ("reason" in body) {
+        if (typeof body.reason !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Reason must be a string.",
+          });
+        }
+
+        const reason = body.reason.trim();
+
+        if (reason.length > 500) {
+          return res.status(400).json({
+            success: false,
+            message: "Reason must not exceed 500 characters.",
+          });
+        }
+
+        rejectionReason = reason === "" ? null : reason;
+      }
+
+      const item = await db
+        .collection("menuItems")
+        .findOne(buildUserIdFilter(itemId));
+
+      if (!item) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const updates = {
+        status: "rejected",
+        isActive: false,
+        updatedAt: new Date(),
+      };
+
+      if ("reason" in body) {
+        updates.rejectionReason = rejectionReason;
+      }
+
+      await db
+        .collection("menuItems")
+        .updateOne(buildUserIdFilter(itemId), { $set: updates });
+
+      const updatedItem = await db
+        .collection("menuItems")
+        .findOne(buildUserIdFilter(itemId));
+
+      res.status(200).json({
+        success: true,
+        message: "Menu item rejected successfully.",
+        data: {
+          item: formatMenuItem(updatedItem),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+// ========================================
+// 22C. PUBLIC MENU
+// Only approved + active items are visible
+// ========================================
+
+// List public menu items (search + category filter)
+app.get("/api/menu", async (req, res, next) => {
+  try {
+    const pagination = parseMenuPagination(req.query);
+
+    if (pagination.error) {
+      return res.status(400).json({
+        success: false,
+        message: pagination.error,
+      });
+    }
+
+    const { page, limit } = pagination;
+    const search = req.query.search ?? "";
+    const category = req.query.category;
+
+    if (typeof search !== "string" || search.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid search value.",
+      });
+    }
+
+    if (
+      category !== undefined &&
+      (typeof category !== "string" || category.length > 60)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid category value.",
+      });
+    }
+
+    const filter = {
+      status: "approved",
+      isActive: true,
+    };
+
+    if (category && category.trim()) {
+      filter.category = category.trim();
+    }
+
+    if (search.trim()) {
+      const searchRegex = new RegExp(escapeRegex(search.trim()), "i");
+
+      filter.$or = [
+        { name: searchRegex },
+        { description: searchRegex },
+        { category: searchRegex },
+      ];
+    }
+
+    const skip = (page - 1) * limit;
+
+    const [items, totalItems] = await Promise.all([
+      db
+        .collection("menuItems")
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+
+      db.collection("menuItems").countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      message: "Menu items retrieved successfully.",
+      data: {
+        items: items.map(formatMenuItem),
+
+        pagination: {
+          currentPage: page,
+          perPage: limit,
+          totalItems,
+          totalPages: Math.ceil(totalItems / limit),
+        },
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Public menu item details (approved + active only)
+app.get("/api/menu/:itemId", async (req, res, next) => {
+  try {
+    const itemId = req.params.itemId;
+
+    if (!isValidUserId(itemId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    const item = await db.collection("menuItems").findOne({
+      ...buildUserIdFilter(itemId),
+      status: "approved",
+      isActive: true,
+    });
+
+    if (!item) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found.",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Menu item retrieved successfully.",
+      data: {
+        item: formatMenuItem(item),
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 
 // ========================================
 // 23. 404 HANDLER
